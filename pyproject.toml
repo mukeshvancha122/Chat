@@ -17,6 +17,7 @@ dependencies = [
     "langchain-text-splitters>=1.2.0",
     "pypdf>=7.3.1",
     "python-dotenv>=1.2.4",
+    "streamlit>=1.68.0",
 ]
 
 [project.scripts]
