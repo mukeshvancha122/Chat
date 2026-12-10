@@ -1,4 +1,4 @@
-# Document Q&A — RAG over your PDFs
+# Document Q&A  RAG over your PDFs
 
 Ask questions about your own PDF documents and get answers grounded in them, with page-level citations like `(4.pdf, page 27)`.
 
