@@ -1,5 +1,7 @@
 # Agentic CI/CD layout
 
+Full design + diagrams: [`AGENTIC_CI_ARCHITECTURE.md`](./AGENTIC_CI_ARCHITECTURE.md).
+
 ```text
 .github/
   workflows/
@@ -29,6 +31,7 @@ evals/
 docs/
   BRANCH_PROTECTION.md
   AGENTIC_CI_LAYOUT.md
+  AGENTIC_CI_ARCHITECTURE.md
 ```
 
 ## Agent roster (12)
