@@ -302,8 +302,13 @@ def main() -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(text, encoding="utf-8")
     print(text)
-    # healed=0, escalated=0 (human follow-up notified), failed=1 (retryable)
-    return 0 if result.get("status") in {"healed", "escalated"} else 1
+    # Exit 0 whenever we made progress (patches committed) or escalated with a report,
+    # so the workflow can still push the heal branch and open/update the PR.
+    if result.get("status") in {"healed", "escalated"}:
+        return 0
+    if result.get("touched"):
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

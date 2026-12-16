@@ -15,11 +15,23 @@ def path_allowed(rel_path: str) -> bool:
     return any(norm == p or norm.startswith(p) for p in ALLOWED_EDIT_PREFIXES)
 
 
+def _remap_common_mistakes(rel: str, root: Path) -> str:
+    """Map common wrong paths onto this repo’s real layout."""
+    if rel == "src/simple.py" and (root / "src/rag/simple.py").exists():
+        return "src/rag/simple.py"
+    if rel.startswith("src/") and not (root / rel).exists():
+        candidate = rel.replace("src/", "src/rag/", 1)
+        if (root / candidate).exists():
+            return candidate
+    return rel
+
+
 def apply_patches(patches: list[dict[str, Any]], *, root: Path | None = None) -> list[str]:
     base = root if root is not None else ROOT
     touched: list[str] = []
     for patch in patches:
         rel = str(patch.get("path") or "").replace("\\", "/").lstrip("./")
+        rel = _remap_common_mistakes(rel, base)
         if not path_allowed(rel):
             raise PermissionError(f"Patch path not allowed: {rel}")
         action = patch.get("action") or "replace"
@@ -27,10 +39,11 @@ def apply_patches(patches: list[dict[str, Any]], *, root: Path | None = None) ->
         if content is None:
             raise ValueError(f"Patch missing content for {rel}")
         dest = base / rel
+        # If model says create but file exists, replace instead.
+        if action == "create" and dest.exists():
+            action = "replace"
         if action == "create":
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists():
-                raise FileExistsError(f"Refusing to create over existing file: {rel}")
             dest.write_text(content, encoding="utf-8")
         elif action == "replace":
             dest.parent.mkdir(parents=True, exist_ok=True)
