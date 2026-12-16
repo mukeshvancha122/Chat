@@ -96,6 +96,74 @@ def heal_once(
     if not patches:
         return {"status": "escalated", "reason": "empty_patches", "patch": patch_out, "triage": triage}
 
+    from automation.ci.patches import path_allowed
+
+    skipped = [p for p in patches if not path_allowed(str(p.get("path") or ""))]
+    patches = [p for p in patches if path_allowed(str(p.get("path") or ""))]
+    if skipped:
+        print(f"Skipping disallowed patch paths: {[p.get('path') for p in skipped]}")
+
+    if not patches:
+        # Retry with explicit allowlisted-path instructions (common when model emits requirements.txt).
+        retry = run_agent(
+            "self_healing_patch",
+            {
+                "attempt": attempt,
+                "triage": triage,
+                "evidence": evidence,
+                "instruction": (
+                    "Previous patches were rejected (disallowed paths like requirements.txt). "
+                    "Fix pytest/ruff/security using ONLY allowed paths: src/, tests/, automation/, "
+                    "evals/, pyproject.toml, uv.lock. Prefer restoring broken app code for failing unit tests."
+                ),
+                "rejected_paths": [p.get("path") for p in skipped],
+            },
+            budget=budget,
+            dry_run=dry_run,
+        ).output
+        patch_out = retry
+        patch_agent = "self_healing_patch"
+        patches = [
+            p
+            for p in (retry.get("patches") or [])
+            if path_allowed(str(p.get("path") or ""))
+            and (retry.get("should_patch", True))
+        ]
+
+    if not patches:
+        notify.dispatch(
+            "self_heal_report",
+            {
+                "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "",
+                "pr_url": os.environ.get("PR_URL", ""),
+                "pr_title": os.environ.get("PR_TITLE", ""),
+                "author": os.environ.get("GITHUB_ACTOR", ""),
+                "agent": patch_agent,
+                "attempt": attempt,
+                "max_attempts": MAX_HEAL_ATTEMPTS,
+                "heal_status": "failed",
+                "failures": list(triage.get("failed_checks") or []),
+                "failed_before": list(triage.get("failed_checks") or []),
+                "files_changed": [],
+                "actions": [
+                    f"Agent proposed disallowed paths: {[p.get('path') for p in skipped]}",
+                    "Retry also produced no allowlisted patches",
+                ],
+                "triage": triage,
+                "commit_message": "",
+                "fixed_summary": "Agent patches rejected by path allowlist",
+                "run_url": os.environ.get("RUN_URL", ""),
+                "risk_level": "medium",
+            },
+        )
+        return {
+            "status": "escalated",
+            "reason": "disallowed_paths_only",
+            "skipped": [p.get("path") for p in skipped],
+            "patch": patch_out,
+            "triage": triage,
+        }
+
     failed_before: list[str] = []
     if (reports_dir / "gates.json").exists():
         try:

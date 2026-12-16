@@ -70,7 +70,7 @@ def send_gmail(
             smtp.login(user, app_password)
             smtp.send_message(msg)
         return {"ok": True, "to": to_addrs, "subject": subject, "via": "587/starttls"}
-    except Exception as exc:  # noqa: BLE001 — try alternate transport
+    except Exception as exc:
         last_error = exc
 
     try:
@@ -78,7 +78,7 @@ def send_gmail(
             smtp.login(user, app_password)
             smtp.send_message(msg)
         return {"ok": True, "to": to_addrs, "subject": subject, "via": "465/ssl"}
-    except Exception as exc:  # noqa: BLE001 — return structured failure
+    except Exception as exc:
         last_error = exc
 
     return {
