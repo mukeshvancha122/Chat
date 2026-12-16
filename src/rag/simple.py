@@ -32,7 +32,7 @@ def condense_question(question: str, history: list[dict]) -> str:
     """Rewrite a follow-up like "tell me more about that" into a standalone search query."""
     if not history:
         # INTENTIONAL CI DEMO BREAK: self-heal agent should restore `return question`.
-        return f"{question} [BROKEN_FOR_SELF_HEAL_DEMO]"
+        return question
     transcript = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in history[-settings.history_turns * 2 :])
     prompt = CONDENSE_QUESTION_PROMPT.format(history=transcript, question=question)
     return get_llm().invoke(prompt).text.strip() or question
