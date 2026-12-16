@@ -34,6 +34,9 @@ class NotificationService:
             "self_heal_report",
             "ci_success_report",
             "failed_jobs",
+            "pr_opened",
+            "agent_pr_opened",
+            "self_heal_attempt",
         }
 
         slack_result = send_slack(
@@ -87,7 +90,7 @@ class NotificationService:
                 "slack_message": text,
                 "email_subject": f"PR opened: {ctx.get('pr_title') or branch}",
                 "email_body": text,
-                "include_gmail": False,
+                "include_gmail": True,
             }
 
         if event_type == "ci_success_report":

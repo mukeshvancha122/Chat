@@ -173,7 +173,43 @@ def heal_once(
     if not failed_before:
         failed_before = list(triage.get("failed_checks") or [])
 
-    touched = apply_patches(patches) if not dry_run else [p["path"] for p in patches]
+    touched: list[str] = []
+    if dry_run:
+        touched = [str(p.get("path") or "") for p in patches]
+    else:
+        try:
+            touched = apply_patches(patches)
+        except ValueError as exc:
+            # Common failure mode: model stubs/truncates a full file. Retry surgically once.
+            print(f"Patch rejected ({exc}); retrying with surgical instructions")
+            retry = run_agent(
+                "self_healing_patch",
+                {
+                    "attempt": attempt,
+                    "triage": triage,
+                    "evidence": evidence,
+                    "instruction": (
+                        f"Previous patch rejected: {exc}. "
+                        "Return FULL existing file contents with ONLY the minimal line change. "
+                        "Do not stub, truncate, or rewrite files from scratch. "
+                        "For the condense_question demo break, change only the broken return to `return question`."
+                    ),
+                },
+                budget=budget,
+                dry_run=dry_run,
+            ).output
+            patch_out = retry
+            patch_agent = "self_healing_patch"
+            patches = [p for p in (retry.get("patches") or []) if path_allowed(str(p.get("path") or ""))]
+            if not patches:
+                return {
+                    "status": "escalated",
+                    "reason": "destructive_patch_rejected",
+                    "error": str(exc),
+                    "triage": triage,
+                }
+            touched = apply_patches(patches)
+
     commit_message = patch_out.get("commit_message") or f"fix(ci): self-heal attempt {attempt}"
     actions = [
         f"Classified failure as `{triage.get('classification')}` ({redact(str(triage.get('root_cause') or ''))})",

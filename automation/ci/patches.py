@@ -42,13 +42,17 @@ def apply_patches(patches: list[dict[str, Any]], *, root: Path | None = None) ->
         # If model says create but file exists, replace instead.
         if action == "create" and dest.exists():
             action = "replace"
-        if action == "create":
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
-        elif action == "replace":
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
-        else:
+        if action not in {"create", "replace"}:
             raise ValueError(f"Unknown patch action: {action}")
+        # Reject destructive stub rewrites of existing files.
+        if action == "replace" and dest.exists():
+            old = dest.read_text(encoding="utf-8")
+            if len(old) > 200 and len(content) < max(80, int(len(old) * 0.5)):
+                raise ValueError(
+                    f"Refusing destructive patch for {rel}: "
+                    f"new content ({len(content)} chars) is much smaller than existing ({len(old)} chars)"
+                )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
         touched.append(rel)
     return touched

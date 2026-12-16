@@ -51,11 +51,22 @@ Required headings (see `.github/PULL_REQUEST_TEMPLATE.md`):
 | `GMAIL_APP_PASSWORD` | Gmail app password |
 | `GMAIL_TO` | Recipient (defaults to `GMAIL_USER`) |
 
+## Actions permissions (required for self-heal PRs)
+
+Repo → **Settings** → **Actions** → **General** → **Workflow permissions**:
+
+1. Select **Read and write permissions**.
+2. Enable **Allow GitHub Actions to create and approve pull requests**.
+
+Without this, Self-heal can push `fix/<sha>-self-heal` branches but `gh pr create` fails with:
+`GitHub Actions is not permitted to create or approve pull requests`.
+
 ## Step-by-step (GitHub UI)
 
 1. Repo → **Settings** → **Rules** → **Rulesets** → **New branch ruleset**.
 2. Target branches: `main`.
 3. Enable: restrict updates, require PR, require reviews = 1, require status checks listed above.
 4. Save ruleset.
-5. Repo → **Settings** → **Secrets and variables** → **Actions** → add secrets above.
-6. Open a test PR from `fix/ci-hygiene-check` with the PR template filled and confirm hygiene + gates run.
+5. Apply **Actions permissions** above.
+6. Repo → **Settings** → **Secrets and variables** → **Actions** → add secrets above.
+7. Open a test PR from `fix/ci-hygiene-check` with the PR template filled and confirm hygiene + gates run.
