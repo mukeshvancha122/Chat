@@ -36,3 +36,11 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+
+[tool.ruff]
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Streamlit UI uses a broad catch to surface errors to the user.
+ignore = ["BLE001"]

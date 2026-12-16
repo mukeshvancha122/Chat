@@ -8,7 +8,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch):
         if key.startswith("RAG_"):
             monkeypatch.delenv(key, raising=False)
 
-    import rag.config as config
+    from rag import config
 
     importlib.reload(config)
     s = config.Settings()
@@ -32,7 +32,7 @@ def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setenv("RAG_PDF_DIR", str(tmp_path / "docs"))
     monkeypatch.setenv("RAG_CHAT_MODEL", "openai:gpt-4o-mini")
 
-    import rag.config as config
+    from rag import config
 
     importlib.reload(config)
     s = config.Settings()

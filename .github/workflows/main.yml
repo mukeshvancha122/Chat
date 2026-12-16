@@ -1,0 +1,599 @@
+# Production CI → report → n8n self-heal loop
+#
+# GitHub Actions runs quality / tests / security and posts a structured report.
+# n8n owns Slack + email, decides whether to self-heal, opens a fix PR (never
+# auto-merges), and notifies humans.
+#
+# Required secrets:
+#   N8N_WEBHOOK_URL   – n8n webhook that handles report + self-heal
+# Optional secrets (if you also notify from Actions; prefer routing via n8n):
+#   SLACK_WEBHOOK_URL
+#
+# n8n webhook contract (POST JSON):
+#   event: ci_report | self_heal_request | workflow_success | workflow_failed
+#   data:  { status, jobs, findings, run_url, pr, self_heal, ... }
+#
+# IMPORTANT — GitHub App / token used BY n8n for self-heal must have:
+#   Contents: Read and write
+#   Pull requests: Read and write
+#   Issues: Read and write          (PR comments)
+#   Workflows: Read and write       (re-run / follow-up)
+# Your current App has Contents + Pull requests as Read-only — self-heal
+# cannot create branches/PRs until those are upgraded to Read and write.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_self_heal:
+        description: "Ask n8n to attempt a self-heal even if CI is green"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  security-events: write
+  actions: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  UV_FROZEN: "1"
+
+jobs:
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      result: ${{ job.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync dependencies
+        run: uv sync --all-groups
+
+      - name: Ruff lint
+        run: |
+          mkdir -p reports
+          set +e
+          uvx ruff check src tests --output-format=json > reports/ruff.json
+          status=$?
+          set -e
+          if [ ! -s reports/ruff.json ]; then echo '[]' > reports/ruff.json; fi
+          uvx ruff check src tests --output-format=concise | tee reports/ruff.txt
+          exit $status
+
+      - name: Upload quality reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      result: ${{ job.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync dependencies
+        run: uv sync --all-groups
+
+      - name: Run pytest
+        run: |
+          mkdir -p reports
+          uv run pytest --tb=short -q \
+            --junitxml=reports/junit.xml \
+            | tee reports/pytest.txt
+
+      - name: Verify package build
+        run: uv build
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      result: ${{ job.status }}
+      high_vulns: ${{ steps.audit.outputs.high_vulns }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync dependencies
+        run: uv sync --all-groups
+
+      - name: Export lock for audit
+        run: |
+          mkdir -p reports
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt > reports/requirements.txt
+
+      - name: Dependency vulnerability scan (pip-audit)
+        id: audit
+        run: |
+          set +e
+          uvx pip-audit \
+            -r reports/requirements.txt \
+            --format json \
+            --output reports/pip-audit.json
+          status=$?
+          set -e
+
+          if [ ! -f reports/pip-audit.json ]; then echo '{"dependencies":[]}' > reports/pip-audit.json; fi
+
+          HIGH=$(python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("reports/pip-audit.json").read_text() or "{}")
+          deps = data.get("dependencies") or data if isinstance(data, list) else data.get("dependencies", [])
+          count = 0
+          for dep in deps:
+              for vuln in dep.get("vulns", []):
+                  # pip-audit does not always include severity; count every known vuln as actionable
+                  count += 1
+          print(count)
+          PY
+          )
+          echo "high_vulns=$HIGH" >> "$GITHUB_OUTPUT"
+          echo "Actionable dependency findings: $HIGH" | tee reports/pip-audit.txt
+
+          # Fail the security job when any known vulnerability is present.
+          if [ "$HIGH" -gt 0 ]; then
+            exit 1
+          fi
+          exit $status
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  evals:
+    name: Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      result: ${{ job.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync dependencies
+        run: uv sync --all-groups
+
+      - name: Smoke import + CLI help (placeholder until RAGAS suite exists)
+        run: |
+          mkdir -p reports
+          uv run python - <<'PY' | tee reports/evals.txt
+          import rag
+          import rag.config
+          import rag.ingestion
+          import rag.simple
+          print("evals_smoke=ok")
+          print("modules=rag,config,ingestion,simple")
+          PY
+          uv run rag --help >/dev/null
+
+      - name: Upload eval reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  pr-feedback:
+    name: PR feedback
+    needs: [quality, test, security, evals]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: false
+
+      - name: Compose PR comment
+        id: comment
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          EVALS: ${{ needs.evals.result }}
+          HIGH_VULNS: ${{ needs.security.outputs.high_vulns }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import pathlib
+
+          def icon(status: str) -> str:
+              return {"success": "✅", "failure": "❌", "cancelled": "⚠️", "skipped": "⏭️"}.get(status, status)
+
+          jobs = {
+              "Quality": os.environ["QUALITY"],
+              "Test": os.environ["TEST"],
+              "Security": os.environ["SECURITY"],
+              "Evals": os.environ["EVALS"],
+          }
+          overall = "failure" if any(v == "failure" for v in jobs.values()) else "success"
+          lines = [
+              "<!-- ci-self-heal-report -->",
+              f"### CI report — **{overall}**",
+              "",
+              "| Check | Result |",
+              "|---|---|",
+          ]
+          for name, status in jobs.items():
+              lines.append(f"| {name} | {icon(status)} `{status}` |")
+          lines += [
+              "",
+              f"Dependency findings counted: **{os.environ.get('HIGH_VULNS') or '0'}**",
+              f"Full run: {os.environ['RUN_URL']}",
+              "",
+              "_Failing checks / vulns are forwarded to n8n for Slack, email, and optional self-heal PR (no auto-merge)._",
+          ]
+          body = "\n".join(lines)
+          # Multiline output for GitHub Actions
+          print("body<<EOF")
+          print(body)
+          print("EOF")
+          pathlib.Path("pr-comment.md").write_text(body)
+          PY
+
+      - name: Post sticky PR comment
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-self-heal-report
+          message: ${{ steps.comment.outputs.body }}
+
+  report:
+    name: Report + notify
+    needs: [quality, test, security, evals]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      overall: ${{ steps.payload.outputs.overall }}
+      self_heal: ${{ steps.payload.outputs.self_heal }}
+
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+        continue-on-error: true
+
+      - name: Build n8n payload
+        id: payload
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          EVALS: ${{ needs.evals.result }}
+          HIGH_VULNS: ${{ needs.security.outputs.high_vulns }}
+          FORCE_SELF_HEAL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_self_heal == 'true' }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message || github.event.pull_request.title || '' }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_URL: ${{ github.event.pull_request.html_url || '' }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          jobs = {
+              "quality": os.environ["QUALITY"],
+              "test": os.environ["TEST"],
+              "security": os.environ["SECURITY"],
+              "evals": os.environ["EVALS"],
+          }
+          failed = [name for name, status in jobs.items() if status == "failure"]
+          high_vulns = int(os.environ.get("HIGH_VULNS") or "0")
+          force = os.environ.get("FORCE_SELF_HEAL", "false").lower() == "true"
+          overall = "failure" if failed else "success"
+          self_heal = bool(failed or high_vulns > 0 or force)
+
+          # Attach compact text snippets from artifacts when present.
+          snippets = {}
+          root = Path("artifacts")
+          if root.exists():
+              for path in root.rglob("*"):
+                  if path.is_file() and path.suffix in {".txt", ".json"} and path.stat().st_size < 100_000:
+                      key = str(path.relative_to(root))
+                      snippets[key] = path.read_text(errors="replace")[:8000]
+
+          payload = {
+              "event": "ci_report",
+              "data": {
+                  "workflow": "CI",
+                  "status": overall,
+                  "self_heal": self_heal,
+                  "self_heal_reason": (
+                      "forced" if force else
+                      ("security_findings" if high_vulns else
+                       ("job_failures" if failed else "none"))
+                  ),
+                  "failed_jobs": failed,
+                  "jobs": jobs,
+                  "findings": {
+                      "dependency_vulnerabilities": high_vulns,
+                  },
+                  "message": os.environ.get("COMMIT_MESSAGE") or "",
+                  "run_id": os.environ["RUN_ID"],
+                  "run_url": os.environ["RUN_URL"],
+                  "repo": os.environ["REPO"],
+                  "branch": os.environ["REF"],
+                  "commit_sha": os.environ["SHA"],
+                  "actor": os.environ["ACTOR"],
+                  "github_event": os.environ["EVENT"],
+                  "pr": {
+                      "number": os.environ.get("PR_NUMBER") or None,
+                      "url": os.environ.get("PR_URL") or None,
+                  },
+                  "channels": ["slack", "email"],
+                  "policy": {
+                      "auto_merge": False,
+                      "open_fix_pr": True,
+                      "notify_on": ["success", "failure", "self_heal"],
+                  },
+                  "artifacts": snippets,
+              },
+          }
+          Path("n8n-payload.json").write_text(json.dumps(payload))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"overall={overall}\n")
+              fh.write(f"self_heal={'true' if self_heal else 'false'}\n")
+          print(json.dumps({"overall": overall, "self_heal": self_heal, "failed": failed}, indent=2))
+          PY
+
+      - name: Send report to n8n (Slack + email + orchestration)
+        env:
+          N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
+        run: |
+          if [ -z "$N8N_WEBHOOK_URL" ]; then
+            echo "N8N_WEBHOOK_URL secret not set; skipping n8n report."
+            exit 0
+          fi
+          python - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          payload = json.loads(Path("n8n-payload.json").read_text())
+          request = urllib.request.Request(
+              os.environ["N8N_WEBHOOK_URL"],
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=45) as response:
+                  print(f"n8n ci_report → HTTP {response.status}")
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"n8n webhook failed: HTTP {exc.code}") from exc
+          except urllib.error.URLError as exc:
+              raise SystemExit(f"n8n webhook failed: {exc.reason}") from exc
+          PY
+
+      - name: Mirror failure ping to Slack (optional)
+        if: steps.payload.outputs.overall == 'failure'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL not set; n8n should own Slack delivery."
+            exit 0
+          fi
+          python - <<'PY'
+          import json, os, urllib.request
+          text = (
+              f"❌ CI failed on `{os.environ['REF']}` "
+              f"({os.environ['SHA'][:7]})\n{os.environ['RUN_URL']}"
+          )
+          req = urllib.request.Request(
+              os.environ["SLACK_WEBHOOK_URL"],
+              data=json.dumps({"text": text}).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          urllib.request.urlopen(req, timeout=30)
+          print("slack mirror sent")
+          PY
+
+  self-heal:
+    name: Request self-heal
+    needs: [report, quality, test, security, evals]
+    # Ask n8n to open a fix branch + PR. Never auto-merge from Actions.
+    if: always() && needs.report.outputs.self_heal == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+        continue-on-error: true
+
+      - name: Dispatch self_heal_request to n8n
+        env:
+          N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          EVALS: ${{ needs.evals.result }}
+          HIGH_VULNS: ${{ needs.security.outputs.high_vulns }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          if [ -z "$N8N_WEBHOOK_URL" ]; then
+            echo "N8N_WEBHOOK_URL secret not set; cannot request self-heal."
+            exit 0
+          fi
+
+          python - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          jobs = {
+              "quality": os.environ["QUALITY"],
+              "test": os.environ["TEST"],
+              "security": os.environ["SECURITY"],
+              "evals": os.environ["EVALS"],
+          }
+          failed = [n for n, s in jobs.items() if s == "failure"]
+          high = int(os.environ.get("HIGH_VULNS") or "0")
+
+          # Compact artifact text for the healer agent.
+          evidence = {}
+          root = Path("artifacts")
+          if root.exists():
+              for path in sorted(root.rglob("*.txt")):
+                  if path.stat().st_size < 50_000:
+                      evidence[str(path.relative_to(root))] = path.read_text(errors="replace")[:6000]
+
+          branch = f"self-heal/{os.environ['SHA'][:7]}-{'-'.join(failed) or 'security'}"
+          title_bits = []
+          if failed:
+              title_bits.append("fix CI: " + ", ".join(failed))
+          if high:
+              title_bits.append(f"patch {high} dependency vulnerabilit{'ies' if high != 1 else 'y'}")
+          title = " | ".join(title_bits) or "Self-heal maintenance"
+
+          description = f"""## Summary
+          Automated self-heal request from CI run [{os.environ['RUN_ID']}]({os.environ['RUN_URL']}).
+
+          ### What failed / needs fixing
+          - Failed jobs: {', '.join(failed) or 'none'}
+          - Dependency vulnerabilities: {high}
+
+          ### Required outcome
+          - Create branch `{branch}` from `{os.environ['SHA']}`
+          - Apply minimal fixes for the failures / vulns above
+          - Open a PR into `{os.environ['REF']}` with a clean description of what changed and why
+          - **Do not merge** — notify Slack + email with the PR link for human review
+
+          ### Job status
+          ```json
+          {json.dumps(jobs, indent=2)}
+          ```
+          """
+
+          payload = {
+              "event": "self_heal_request",
+              "data": {
+                  "workflow": "CI",
+                  "repo": os.environ["REPO"],
+                  "base_branch": os.environ["REF"],
+                  "base_sha": os.environ["SHA"],
+                  "suggested_branch": branch,
+                  "pr_title": title,
+                  "pr_body": description,
+                  "auto_merge": False,
+                  "notify": ["slack", "email"],
+                  "failed_jobs": failed,
+                  "jobs": jobs,
+                  "findings": {"dependency_vulnerabilities": high},
+                  "run_url": os.environ["RUN_URL"],
+                  "actor": os.environ["ACTOR"],
+                  "github_event": os.environ["EVENT"],
+                  "source_pr": os.environ.get("PR_NUMBER") or None,
+                  "evidence": evidence,
+              },
+          }
+
+          request = urllib.request.Request(
+              os.environ["N8N_WEBHOOK_URL"],
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  print(f"n8n self_heal_request → HTTP {response.status}")
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"n8n self-heal webhook failed: HTTP {exc.code}") from exc
+          except urllib.error.URLError as exc:
+              raise SystemExit(f"n8n self-heal webhook failed: {exc.reason}") from exc
+          PY

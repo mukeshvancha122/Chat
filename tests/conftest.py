@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from rag.vectorstore import get_vector_store
-from tests.helpers import FakeVectorStore, blank_pdf as write_blank_pdf, pdf_with_text
+from tests.helpers import FakeVectorStore, pdf_with_text
+from tests.helpers import blank_pdf as write_blank_pdf
 
 
 @pytest.fixture
