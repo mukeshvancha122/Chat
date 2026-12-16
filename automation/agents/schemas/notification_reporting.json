@@ -9,6 +9,7 @@
         "agent_pr_opened",
         "failed_jobs",
         "self_heal_attempt",
+        "self_heal_report",
         "security_auto_healed",
         "failed_pr_report"
       ]

@@ -96,8 +96,24 @@ def heal_once(
     if not patches:
         return {"status": "escalated", "reason": "empty_patches", "patch": patch_out, "triage": triage}
 
+    failed_before: list[str] = []
+    if (reports_dir / "gates.json").exists():
+        try:
+            failed_before = list(json.loads((reports_dir / "gates.json").read_text()).get("failed") or [])
+        except json.JSONDecodeError:
+            failed_before = []
+    if not failed_before:
+        failed_before = list(triage.get("failed_checks") or [])
+
     touched = apply_patches(patches) if not dry_run else [p["path"] for p in patches]
     commit_message = patch_out.get("commit_message") or f"fix(ci): self-heal attempt {attempt}"
+    actions = [
+        f"Classified failure as `{triage.get('classification')}` ({redact(str(triage.get('root_cause') or ''))})",
+        f"Selected agent `{patch_agent}`",
+        f"Applied {len(patches)} file patch(es): {', '.join(touched) or 'none'}",
+        f"Created commit `{commit_message}`" if not dry_run else "Dry-run: skipped git commit",
+        "Re-ran deterministic gates (ruff, pytest, pip-audit, evals)",
+    ]
 
     if not dry_run:
         subprocess.run(["git", "add", "--", *touched], cwd=ROOT, check=False)
@@ -105,6 +121,7 @@ def heal_once(
 
     gates = run_gates(skip_evals=False) if not dry_run else {"ok": False, "failed": ["dry_run"]}
     security_fixed = bool(patch_out.get("security_finding_fixed"))
+    heal_status = "success" if gates.get("ok") else "failed"
 
     ctx = {
         "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "",
@@ -114,22 +131,30 @@ def heal_once(
         "agent": patch_agent,
         "attempt": attempt,
         "max_attempts": MAX_HEAL_ATTEMPTS,
-        "heal_status": "success" if gates.get("ok") else "failed",
+        "heal_status": heal_status,
         "failures": gates.get("failed") or [],
+        "failed_before": failed_before,
         "files_changed": touched,
+        "actions": actions,
+        "triage": triage,
+        "commit_message": commit_message,
         "risk_level": patch_out.get("risk_level") or "medium",
         "fixed_summary": patch_out.get("rationale") or patch_out.get("summary") or "",
+        "rationale": patch_out.get("rationale") or patch_out.get("summary") or "",
         "verification": "gates_green" if gates.get("ok") else "gates_still_failing",
         "run_url": os.environ.get("RUN_URL", ""),
     }
 
     notify.dispatch("self_heal_attempt", ctx)
+    notify.dispatch("self_heal_report", ctx)  # detailed Slack + Gmail report
     if security_fixed:
         notify.dispatch("security_auto_healed", ctx)
 
     heal_entry = (
         f"attempt {attempt}/{MAX_HEAL_ATTEMPTS} via `{patch_agent}` — "
-        f"{'PASS' if gates.get('ok') else 'FAIL'} — {redact(str(patch_out.get('rationale') or patch_out.get('summary') or ''))}"
+        f"{'PASS' if gates.get('ok') else 'FAIL'} — "
+        f"files: {', '.join(touched) or 'none'} — "
+        f"{redact(str(patch_out.get('rationale') or patch_out.get('summary') or ''))}"
     )
     body_path = Path(os.environ.get("PR_BODY_FILE", "reports/pr_body.md"))
     body_path.parent.mkdir(parents=True, exist_ok=True)

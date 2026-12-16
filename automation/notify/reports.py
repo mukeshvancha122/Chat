@@ -29,7 +29,10 @@ class NotificationService:
         slack_text = drafted.get("slack_message") or self._template(event_type, context)["slack_message"]
         email_subject = drafted.get("email_subject") or f"[{event_type}] CI report"
         email_body = drafted.get("email_body") or slack_text
-        include_gmail = bool(drafted.get("include_gmail")) or event_type == "failed_pr_report"
+        include_gmail = bool(drafted.get("include_gmail")) or event_type in {
+            "failed_pr_report",
+            "self_heal_report",
+        }
 
         slack_result = send_slack(
             self.config.slack_webhook_url,
@@ -38,14 +41,17 @@ class NotificationService:
         )
         gmail_result = None
         if include_gmail:
-            gmail_result = send_gmail(
-                user=self.config.gmail_user,
-                app_password=self.config.gmail_app_password,
-                to_addrs=self.config.gmail_to,
-                subject=email_subject,
-                body=email_body,
-                dry_run=self.config.dry_run,
-            )
+            try:
+                gmail_result = send_gmail(
+                    user=self.config.gmail_user,
+                    app_password=self.config.gmail_app_password,
+                    to_addrs=self.config.gmail_to,
+                    subject=email_subject,
+                    body=email_body,
+                    dry_run=self.config.dry_run,
+                )
+            except Exception as exc:
+                gmail_result = {"ok": False, "error": str(exc)}
         return {
             "event_type": event_type,
             "slack": slack_result,
@@ -114,6 +120,57 @@ class NotificationService:
                 "email_subject": f"Self-heal {attempt}/{max_attempts} on {branch}",
                 "email_body": text,
                 "include_gmail": False,
+            }
+
+        if event_type == "self_heal_report":
+            status = ctx.get("heal_status") or "unknown"
+            triage = ctx.get("triage") or {}
+            actions = ctx.get("actions") or []
+            files = ctx.get("files_changed") or []
+            before = ctx.get("failed_before") or []
+            after = ctx.get("failures") or []
+            rationale = redact(str(ctx.get("fixed_summary") or ctx.get("rationale") or ""))
+            commit_message = ctx.get("commit_message") or ""
+            lines = [
+                f"{'✅' if status == 'success' else '⚠️'} *Self-Heal Report* ({attempt}/{max_attempts})",
+                "",
+                "*What happened*",
+                f"• Initial failed checks: {', '.join(before) or 'unknown'}",
+                f"• Triage classification: `{triage.get('classification', 'n/a')}`",
+                f"• Root cause: {redact(str(triage.get('root_cause') or 'n/a'))}",
+                f"• Transient?: {triage.get('transient', False)}",
+                "",
+                "*What the agent did*",
+                f"• Agent: `{agent or 'self_healing_patch'}`",
+                f"• Rationale: {rationale or 'n/a'}",
+                f"• Commit: `{commit_message}`" if commit_message else "• Commit: _none_",
+                f"• Files touched: {', '.join(f'`{f}`' for f in files) or '_none_'}",
+            ]
+            if actions:
+                lines.append("• Actions:")
+                for a in actions:
+                    lines.append(f"  - {redact(str(a))}")
+            lines += [
+                "",
+                "*Verification*",
+                f"• Heal status: `{status}`",
+                f"• Gates after heal: {'PASS' if status == 'success' else 'FAIL'}",
+                f"• Remaining failures: {', '.join(after) or 'none'}",
+                f"• Risk: {risk}",
+                "",
+                f"• Branch: `{branch}`",
+                f"• PR: {pr_url or '_n/a_'}",
+                f"• CI run: {ctx.get('run_url') or '_n/a_'}",
+                f"• Next action: {'human review of agent PR (do not auto-merge)' if status == 'success' else 'retry/heal or human intervention'}",
+            ]
+            text = "\n".join(lines)
+            return {
+                "event_type": event_type,
+                "severity": "info" if status == "success" else "warning",
+                "slack_message": text,
+                "email_subject": f"[Self-Heal {status}] {branch or ctx.get('pr_title') or 'CI'} ({attempt}/{max_attempts})",
+                "email_body": text,
+                "include_gmail": True,
             }
 
         if event_type == "security_auto_healed":
