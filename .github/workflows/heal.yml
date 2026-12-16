@@ -234,19 +234,26 @@ jobs:
           cat reports/heal.json || true
 
       - name: Push heal commit
+        id: push
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         run: |
           git config user.name "ci-self-heal[bot]"
           git config user.email "ci-self-heal[bot]@users.noreply.github.com"
-          # Keep going even if heal step exited non-zero after committing patches.
-          if git rev-parse --verify HEAD >/dev/null 2>&1; then
+          # Only push when heal actually created a commit ahead of the base SHA.
+          AHEAD=$(git rev-list --count "${{ steps.meta.outputs.sha }}..HEAD" 2>/dev/null || echo 0)
+          echo "commits_ahead=$AHEAD" >> "$GITHUB_OUTPUT"
+          if [ "${AHEAD:-0}" -gt 0 ]; then
             git pull --rebase || true
             git push -u origin "HEAD:${{ steps.meta.outputs.ref }}"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No heal commits to push; skipping branch push / PR."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Open agent-authored fix PR (push failures)
         id: openpr
-        if: ${{ always() && steps.meta.outputs.create_pr == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        if: ${{ always() && steps.meta.outputs.create_pr == 'true' && steps.push.outputs.pushed == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
