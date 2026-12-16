@@ -1,5 +1,5 @@
-# Deterministic CI gates + Slack/Gmail notifications.
-# Self-heal runs in heal.yml after CI failure on pull_request.
+# Deterministic CI gates + always-on Slack/Gmail reports.
+# Visible agent jobs showcase the roster; Self-heal.yml opens fix PRs on failure.
 #
 # Secrets: OPENAI_API_KEY, SLACK_WEBHOOK_URL, GMAIL_USER, GMAIL_APP_PASSWORD, GMAIL_TO
 
@@ -61,6 +61,7 @@ jobs:
       - run: uv sync --all-groups
       - name: Ruff
         run: |
+          set -o pipefail
           mkdir -p reports
           uvx ruff check src tests automation | tee reports/ruff.txt
       - uses: actions/upload-artifact@v4
@@ -83,6 +84,7 @@ jobs:
       - run: uv sync --all-groups
       - name: Pytest
         run: |
+          set -o pipefail
           mkdir -p reports
           uv run pytest --tb=short -q --junitxml=reports/junit.xml | tee reports/pytest.txt
       - run: uv build
@@ -106,11 +108,11 @@ jobs:
       - run: uv sync --all-groups
       - name: pip-audit
         run: |
+          set -o pipefail
           mkdir -p reports
           uv export --frozen --no-dev --no-emit-project --format requirements-txt > reports/requirements.txt
           set +e
           uvx pip-audit -r reports/requirements.txt --format json --output reports/pip-audit.json
-          audit_status=$?
           set -e
           python - <<'PY' | tee reports/pip-audit.txt
           import json
@@ -122,7 +124,6 @@ jobs:
           print(f"vulns={count}")
           raise SystemExit(1 if count else 0)
           PY
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -143,6 +144,7 @@ jobs:
       - run: uv sync --all-groups
       - name: Golden evals
         run: |
+          set -o pipefail
           mkdir -p reports
           uv run python -m evals.runner | tee reports/evals.txt
       - uses: actions/upload-artifact@v4
@@ -152,10 +154,8 @@ jobs:
           path: reports/
           if-no-files-found: ignore
 
-  notify:
-    name: Notify
-    needs: [hygiene, quality, test, security, evals]
-    if: always()
+  agents-roster:
+    name: "Agent: roster showcase"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -165,7 +165,32 @@ jobs:
           enable-cache: true
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --all-groups
-      - name: Slack / Gmail on failures
+      - name: List specialized agents
+        run: |
+          uv run python - <<'PY'
+          import json
+          from pathlib import Path
+          roster = json.loads(Path("automation/agents/roster.json").read_text())
+          print("=== Specialized agent roster (12) ===")
+          for i, (aid, meta) in enumerate(roster["agents"].items(), 1):
+              print(f"{i:2d}. {aid:28s}  {meta['name']}")
+          print("\nDeterministic gates own pass/fail. Agents assist triage/heal/notify only.")
+          PY
+
+  agent-notification:
+    name: "Agent: notification_reporting"
+    needs: [hygiene, quality, test, security, evals]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Draft + send CI report (success or failure)
         continue-on-error: true
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -179,9 +204,10 @@ jobs:
           EVALS: ${{ needs.evals.result }}
           HYGIENE: ${{ needs.hygiene.result }}
           PR_URL: ${{ github.event.pull_request.html_url || '' }}
-          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || github.event.head_commit.message || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          echo "::group::Running notification_reporting agent"
           uv run python - <<'PY'
           import os
           from automation.notify.reports import NotificationService
@@ -194,16 +220,93 @@ jobs:
               "evals": os.environ["EVALS"],
           }
           failed = [k for k, v in jobs.items() if v == "failure"]
-          if not failed:
-              print("no failures; skip notify")
-              raise SystemExit(0)
+          overall = "failure" if failed else "success"
+          print(f"CI overall={overall} failed={failed}")
+
           svc = NotificationService(use_llm=bool(os.environ.get("OPENAI_API_KEY")))
-          print(svc.dispatch("failed_jobs", {
+          ctx = {
               "branch": os.environ.get("GITHUB_REF_NAME", ""),
               "pr_url": os.environ.get("PR_URL", ""),
               "pr_title": os.environ.get("PR_TITLE", ""),
               "author": os.environ.get("GITHUB_ACTOR", ""),
               "failures": failed,
               "run_url": os.environ.get("RUN_URL", ""),
-          }))
+              "checks_status": overall,
+              "jobs": jobs,
+          }
+          if failed:
+              result = svc.dispatch("failed_jobs", ctx)
+          else:
+              result = svc.dispatch("ci_success_report", ctx)
+          print(result)
+          gmail = (result or {}).get("gmail") or {}
+          if gmail and not gmail.get("ok") and not gmail.get("dry_run"):
+              raise SystemExit(f"Gmail send failed: {gmail}")
           PY
+          echo "::endgroup::"
+
+  agent-triage-preview:
+    name: "Agent: ci_failure_triage (preview)"
+    needs: [hygiene, quality, test, security, evals]
+    if: always() && (needs.test.result == 'failure' || needs.quality.result == 'failure' || needs.security.result == 'failure' || needs.evals.result == 'failure' || needs.hygiene.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+      - name: Run ci_failure_triage agent
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          EVALS: ${{ needs.evals.result }}
+          HYGIENE: ${{ needs.hygiene.result }}
+        run: |
+          echo "::group::ci_failure_triage agent"
+          mkdir -p reports
+          if [ -d artifacts ]; then find artifacts -type f \( -name '*.txt' -o -name '*.json' \) -exec cp {} reports/ \; || true; fi
+          uv run python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from automation.agent_runner import run_agent
+
+          failed = [k for k, v in {
+              "hygiene": os.environ["HYGIENE"],
+              "quality": os.environ["QUALITY"],
+              "test": os.environ["TEST"],
+              "security": os.environ["SECURITY"],
+              "evals": os.environ["EVALS"],
+          }.items() if v == "failure"]
+          evidence = ""
+          for p in Path("reports").glob("*"):
+              if p.is_file():
+                  evidence += f"\n## {p.name}\n{p.read_text(errors='replace')[:4000]}"
+          if not os.environ.get("OPENAI_API_KEY"):
+              print("OPENAI_API_KEY missing; skipping live triage")
+              raise SystemExit(0)
+          result = run_agent("ci_failure_triage", {
+              "failed_checks": failed,
+              "evidence": evidence,
+              "attempt": 0,
+              "max_attempts": 3,
+          })
+          print(json.dumps(result.output, indent=2))
+          Path("reports/triage.json").write_text(json.dumps(result.output, indent=2))
+          PY
+          echo "::endgroup::"
+          echo "Self-heal workflow will apply patches and open/update a PR next."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: triage-preview
+          path: reports/
+          if-no-files-found: ignore

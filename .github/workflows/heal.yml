@@ -205,7 +205,7 @@ jobs:
               --out reports/pr_body.md
           fi
 
-      - name: Run heal attempt
+      - name: "Agent: ci_failure_triage + self_healing_patch"
         id: heal
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -219,6 +219,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GITHUB_HEAD_REF: ${{ steps.meta.outputs.ref }}
         run: |
+          echo "::group::Self-heal agents (triage → patch → re-gate → email report)"
           EXTRA=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             EXTRA="--dry-run"
@@ -228,6 +229,9 @@ jobs:
             exit 1
           fi
           uv run python -m automation.ci.heal --attempt "${{ steps.meta.outputs.attempt }}" --reports-dir reports --json-out reports/heal.json $EXTRA
+          echo "::endgroup::"
+          echo "=== heal.json ==="
+          cat reports/heal.json || true
 
       - name: Push heal commit
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}

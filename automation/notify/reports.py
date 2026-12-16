@@ -32,6 +32,8 @@ class NotificationService:
         include_gmail = bool(drafted.get("include_gmail")) or event_type in {
             "failed_pr_report",
             "self_heal_report",
+            "ci_success_report",
+            "failed_jobs",
         }
 
         slack_result = send_slack(
@@ -88,21 +90,48 @@ class NotificationService:
                 "include_gmail": False,
             }
 
-        if event_type == "failed_jobs":
+        if event_type == "ci_success_report":
+            jobs = ctx.get("jobs") or {}
+            job_lines = "\n".join(f"  - {name}: `{status}`" for name, status in jobs.items()) or "  - (n/a)"
             text = (
-                f"❌ CI job failure\n"
-                f"• PR: {pr_url}\n"
+                f"✅ *CI Success Report*\n"
                 f"• Branch: `{branch}`\n"
+                f"• Author: {author}\n"
+                f"• PR: {pr_url or '_n/a_'}\n"
+                f"• Run: {ctx.get('run_url', '')}\n"
+                f"• Title/commit: {ctx.get('pr_title') or '_n/a_'}\n"
+                f"• Jobs:\n{job_lines}\n"
+                f"• Agents: roster showcase ran; heal idle (no failures)"
+            )
+            return {
+                "event_type": event_type,
+                "severity": "info",
+                "slack_message": text,
+                "email_subject": f"[CI Success] {branch or 'repo'}",
+                "email_body": text,
+                "include_gmail": True,
+            }
+
+        if event_type == "failed_jobs":
+            jobs = ctx.get("jobs") or {}
+            job_lines = "\n".join(f"  - {name}: `{status}`" for name, status in jobs.items()) or "  - (n/a)"
+            text = (
+                f"❌ *CI Failure Report*\n"
+                f"• Branch: `{branch}`\n"
+                f"• Author: {author}\n"
+                f"• PR: {pr_url or '_n/a_'}\n"
                 f"• Failures: {', '.join(failures) or 'unknown'}\n"
-                f"• Run: {ctx.get('run_url', '')}"
+                f"• Jobs:\n{job_lines}\n"
+                f"• Run: {ctx.get('run_url', '')}\n"
+                f"• Next: Self-heal workflow will triage + open/update a fix PR"
             )
             return {
                 "event_type": event_type,
                 "severity": "error",
                 "slack_message": text,
-                "email_subject": f"CI failed on {branch}",
+                "email_subject": f"[CI Failed] {branch or 'repo'}",
                 "email_body": text,
-                "include_gmail": False,
+                "include_gmail": True,
             }
 
         if event_type == "self_heal_attempt":

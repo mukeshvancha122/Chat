@@ -7,6 +7,7 @@
       "enum": [
         "pr_opened",
         "agent_pr_opened",
+        "ci_success_report",
         "failed_jobs",
         "self_heal_attempt",
         "self_heal_report",
