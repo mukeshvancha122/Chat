@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "title": { "type": "string" },
+    "summary": { "type": "string" },
+    "duplicate_of": { "type": ["string", "null"] },
+    "labels": { "type": "array", "items": { "type": "string" } },
+    "priority": { "type": "string", "enum": ["p0", "p1", "p2", "p3"] },
+    "scope_boundaries": { "type": "array", "items": { "type": "string" } },
+    "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
+    "recommended_branch_prefix": {
+      "type": "string",
+      "enum": ["feat", "fix", "chore", "hotfix", "sec", "docs", "refactor", "test"]
+    }
+  },
+  "required": [
+    "title",
+    "summary",
+    "duplicate_of",
+    "labels",
+    "priority",
+    "scope_boundaries",
+    "acceptance_criteria",
+    "recommended_branch_prefix"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "classification": {
+      "type": "string",
+      "enum": ["transient_flake", "real_failure", "security", "eval", "infra"]
+    },
+    "transient": { "type": "boolean" },
+    "root_cause": { "type": "string" },
+    "failed_checks": { "type": "array", "items": { "type": "string" } },
+    "recommended_agent": {
+      "type": "string",
+      "enum": [
+        "lint_type_fix",
+        "self_healing_patch",
+        "security_dependency",
+        "test_reproduction",
+        "implementation",
+        "none"
+      ]
+    },
+    "summary": { "type": "string" }
+  },
+  "required": [
+    "classification",
+    "transient",
+    "root_cause",
+    "failed_checks",
+    "recommended_agent",
+    "summary"
+  ]
+}

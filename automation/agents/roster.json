@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "max_heal_attempts": 3,
+  "agents": {
+    "issue_triage": {
+      "name": "Issue Triage & Scoping Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": []
+    },
+    "branch_pr_hygiene": {
+      "name": "Branch & PR Hygiene Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": [".github/"]
+    },
+    "test_reproduction": {
+      "name": "Test & Reproduction Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["tests/", "evals/"]
+    },
+    "implementation": {
+      "name": "Implementation Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["src/", "tests/", "automation/", "evals/", "pyproject.toml", "uv.lock"]
+    },
+    "lint_type_fix": {
+      "name": "Lint, Format & Type-Fix Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["src/", "tests/", "automation/", "evals/"]
+    },
+    "code_quality_critic": {
+      "name": "Code Quality & Diff Critic Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": []
+    },
+    "security_dependency": {
+      "name": "Security & Dependency Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["pyproject.toml", "uv.lock", "src/", ".github/"]
+    },
+    "llm_eval": {
+      "name": "AI / LLM Eval Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["evals/", "src/rag/"]
+    },
+    "ci_failure_triage": {
+      "name": "CI Failure Triage Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": []
+    },
+    "self_healing_patch": {
+      "name": "Self-Healing Patch Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": ["src/", "tests/", "automation/", "evals/", "pyproject.toml", "uv.lock"]
+    },
+    "release_merge_readiness": {
+      "name": "Release & Merge Readiness Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": []
+    },
+    "notification_reporting": {
+      "name": "Notification & Reporting Agent",
+      "model": "gpt-4.1-mini",
+      "path_boundaries": []
+    }
+  }
+}

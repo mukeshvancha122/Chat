@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "should_patch": { "type": "boolean" },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" },
+          "action": { "type": "string", "enum": ["create", "replace"] }
+        },
+        "required": ["path", "content", "action"]
+      }
+    },
+    "unresolved": { "type": "array", "items": { "type": "string" } },
+    "rationale": { "type": "string" }
+  },
+  "required": ["should_patch", "patches", "unresolved", "rationale"]
+}

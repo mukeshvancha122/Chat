@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "pr_opened",
+        "agent_pr_opened",
+        "failed_jobs",
+        "self_heal_attempt",
+        "security_auto_healed",
+        "failed_pr_report"
+      ]
+    },
+    "severity": { "type": "string", "enum": ["info", "warning", "error", "critical"] },
+    "slack_message": { "type": "string" },
+    "email_subject": { "type": "string" },
+    "email_body": { "type": "string" },
+    "include_gmail": { "type": "boolean" }
+  },
+  "required": [
+    "event_type",
+    "severity",
+    "slack_message",
+    "email_subject",
+    "email_body",
+    "include_gmail"
+  ]
+}

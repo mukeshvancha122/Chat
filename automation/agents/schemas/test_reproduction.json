@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "should_add_tests": { "type": "boolean" },
+    "rationale": { "type": "string" },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" },
+          "action": { "type": "string", "enum": ["create", "replace"] }
+        },
+        "required": ["path", "content", "action"]
+      }
+    },
+    "weakened_assertions_detected": { "type": "boolean" }
+  },
+  "required": [
+    "should_add_tests",
+    "rationale",
+    "patches",
+    "weakened_assertions_detected"
+  ]
+}

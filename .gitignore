@@ -4,5 +4,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+reports/
 .ipynb_checkpoints/
 .DS_Store

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Bounded self-healing loop: triage → patch → re-run gates → notify."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from automation.agent_runner import RunBudget, run_agent
+from automation.ci.patches import apply_patches
+from automation.ci.run_gates import run_gates
+from automation.ci.update_pr_body import append_heal_entry, render_pr_body
+from automation.config import MAX_HEAL_ATTEMPTS, ROOT
+from automation.notify.reports import NotificationService
+from automation.redact import redact
+
+
+def _read_evidence(reports_dir: Path) -> str:
+    if not reports_dir.exists():
+        return ""
+    chunks: list[str] = []
+    for path in sorted(reports_dir.rglob("*")):
+        if path.is_file() and path.suffix in {".txt", ".json", ".xml"}:
+            chunks.append(f"## {path.name}\n{path.read_text(encoding='utf-8', errors='replace')[:8000]}")
+    return redact("\n\n".join(chunks), max_chars=50_000)
+
+
+def _git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def heal_once(
+    *,
+    attempt: int,
+    reports_dir: Path,
+    dry_run: bool = False,
+) -> dict:
+    evidence = _read_evidence(reports_dir)
+    budget = RunBudget()
+    notify = NotificationService(use_llm=not dry_run)
+
+    triage = run_agent(
+        "ci_failure_triage",
+        {
+            "attempt": attempt,
+            "max_attempts": MAX_HEAL_ATTEMPTS,
+            "evidence": evidence,
+            "failed_checks": json.loads((reports_dir / "gates.json").read_text())["failed"]
+            if (reports_dir / "gates.json").exists()
+            else [],
+        },
+        budget=budget,
+        dry_run=dry_run,
+    ).output
+
+    if triage.get("transient"):
+        return {
+            "status": "escalated",
+            "reason": "classified_as_transient",
+            "triage": triage,
+        }
+
+    patch_agent = triage.get("recommended_agent") or "self_healing_patch"
+    if patch_agent in {"none"}:
+        return {"status": "escalated", "reason": "no_recommended_agent", "triage": triage}
+
+    if patch_agent not in {
+        "self_healing_patch",
+        "lint_type_fix",
+        "security_dependency",
+        "test_reproduction",
+        "implementation",
+    }:
+        patch_agent = "self_healing_patch"
+
+    patch_out = run_agent(
+        patch_agent if patch_agent != "self_healing_patch" else "self_healing_patch",
+        {
+            "attempt": attempt,
+            "triage": triage,
+            "evidence": evidence,
+            "instruction": "Produce minimal patches to fix the failed deterministic gates.",
+        },
+        budget=budget,
+        dry_run=dry_run,
+    ).output
+
+    # normalize patch shape across agents
+    if "should_patch" in patch_out and not patch_out.get("should_patch"):
+        return {"status": "escalated", "reason": "agent_declined_patch", "patch": patch_out, "triage": triage}
+
+    patches = patch_out.get("patches") or []
+    if not patches:
+        return {"status": "escalated", "reason": "empty_patches", "patch": patch_out, "triage": triage}
+
+    touched = apply_patches(patches) if not dry_run else [p["path"] for p in patches]
+    commit_message = patch_out.get("commit_message") or f"fix(ci): self-heal attempt {attempt}"
+
+    if not dry_run:
+        subprocess.run(["git", "add", "--", *touched], cwd=ROOT, check=False)
+        subprocess.run(["git", "commit", "-m", commit_message], cwd=ROOT, check=False)
+
+    gates = run_gates(skip_evals=False) if not dry_run else {"ok": False, "failed": ["dry_run"]}
+    security_fixed = bool(patch_out.get("security_finding_fixed"))
+
+    ctx = {
+        "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "",
+        "pr_url": os.environ.get("PR_URL", ""),
+        "pr_title": os.environ.get("PR_TITLE", ""),
+        "author": os.environ.get("GITHUB_ACTOR", ""),
+        "agent": patch_agent,
+        "attempt": attempt,
+        "max_attempts": MAX_HEAL_ATTEMPTS,
+        "heal_status": "success" if gates.get("ok") else "failed",
+        "failures": gates.get("failed") or [],
+        "files_changed": touched,
+        "risk_level": patch_out.get("risk_level") or "medium",
+        "fixed_summary": patch_out.get("rationale") or patch_out.get("summary") or "",
+        "verification": "gates_green" if gates.get("ok") else "gates_still_failing",
+        "run_url": os.environ.get("RUN_URL", ""),
+    }
+
+    notify.dispatch("self_heal_attempt", ctx)
+    if security_fixed:
+        notify.dispatch("security_auto_healed", ctx)
+
+    heal_entry = (
+        f"attempt {attempt}/{MAX_HEAL_ATTEMPTS} via `{patch_agent}` — "
+        f"{'PASS' if gates.get('ok') else 'FAIL'} — {redact(str(patch_out.get('rationale') or patch_out.get('summary') or ''))}"
+    )
+    body_path = Path(os.environ.get("PR_BODY_FILE", "reports/pr_body.md"))
+    body_path.parent.mkdir(parents=True, exist_ok=True)
+    if body_path.exists():
+        body_path.write_text(append_heal_entry(body_path.read_text(encoding="utf-8"), heal_entry), encoding="utf-8")
+    else:
+        body_path.write_text(
+            render_pr_body(
+                summary="Automated self-heal update",
+                trigger=os.environ.get("RUN_URL", "CI failure"),
+                heal_entries=[heal_entry],
+                verification=json.dumps(gates.get("failed") or []),
+                risk=str(patch_out.get("risk_level") or "medium"),
+            ),
+            encoding="utf-8",
+        )
+
+    return {
+        "status": "healed" if gates.get("ok") else "failed",
+        "attempt": attempt,
+        "touched": touched,
+        "triage": triage,
+        "patch": {k: v for k, v in patch_out.items() if k != "patches"},
+        "gates": {"ok": gates.get("ok"), "failed": gates.get("failed")},
+        "budget_tokens": budget.tokens_used,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--attempt", type=int, default=1)
+    parser.add_argument("--reports-dir", type=Path, default=Path("reports"))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+
+    if args.attempt > MAX_HEAL_ATTEMPTS:
+        result = {"status": "escalated", "reason": "max_attempts_exceeded", "attempt": args.attempt}
+        notify = NotificationService(use_llm=not args.dry_run)
+        notify.dispatch(
+            "failed_pr_report",
+            {
+                "branch": os.environ.get("GITHUB_REF_NAME", ""),
+                "pr_url": os.environ.get("PR_URL", ""),
+                "pr_title": os.environ.get("PR_TITLE", ""),
+                "attempt": MAX_HEAL_ATTEMPTS,
+                "max_attempts": MAX_HEAL_ATTEMPTS,
+                "failures": [],
+                "last_error": "max heal attempts exhausted",
+                "owner": os.environ.get("GITHUB_ACTOR", ""),
+            },
+        )
+    else:
+        # Ensure baseline gate report exists
+        if not (args.reports_dir / "gates.json").exists():
+            run_gates()
+        result = heal_once(attempt=args.attempt, reports_dir=args.reports_dir, dry_run=args.dry_run)
+        if result.get("status") == "failed" and args.attempt >= MAX_HEAL_ATTEMPTS:
+            NotificationService(use_llm=not args.dry_run).dispatch(
+                "failed_pr_report",
+                {
+                    "branch": os.environ.get("GITHUB_REF_NAME", ""),
+                    "pr_url": os.environ.get("PR_URL", ""),
+                    "pr_title": os.environ.get("PR_TITLE", ""),
+                    "attempt": args.attempt,
+                    "max_attempts": MAX_HEAL_ATTEMPTS,
+                    "failures": (result.get("gates") or {}).get("failed") or [],
+                    "last_error": result.get("reason") or "still failing after heal",
+                    "files_changed": result.get("touched") or [],
+                    "owner": os.environ.get("GITHUB_ACTOR", ""),
+                },
+            )
+            result["status"] = "escalated"
+
+    text = json.dumps(result, indent=2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(text, encoding="utf-8")
+    print(text)
+    # healed=0, escalated=0 (human follow-up notified), failed=1 (retryable)
+    return 0 if result.get("status") in {"healed", "escalated"} else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,209 @@
+# Deterministic CI gates + Slack/Gmail notifications.
+# Self-heal runs in heal.yml after CI failure on pull_request.
+#
+# Secrets: OPENAI_API_KEY, SLACK_WEBHOOK_URL, GMAIL_USER, GMAIL_APP_PASSWORD, GMAIL_TO
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  actions: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  UV_FROZEN: "1"
+  MAX_HEAL_ATTEMPTS: "3"
+
+jobs:
+  hygiene:
+    name: Branch & PR hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Validate branch name
+        if: github.event_name == 'pull_request'
+        run: uv run python -m automation.ci.validate_branch --branch "${{ github.head_ref }}"
+      - name: Validate PR body contract
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: uv run python -m automation.ci.validate_pr
+
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Ruff
+        run: |
+          mkdir -p reports
+          uvx ruff check src tests automation | tee reports/ruff.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Pytest
+        run: |
+          mkdir -p reports
+          uv run pytest --tb=short -q --junitxml=reports/junit.xml | tee reports/pytest.txt
+      - run: uv build
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: pip-audit
+        run: |
+          mkdir -p reports
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt > reports/requirements.txt
+          set +e
+          uvx pip-audit -r reports/requirements.txt --format json --output reports/pip-audit.json
+          audit_status=$?
+          set -e
+          python - <<'PY' | tee reports/pip-audit.txt
+          import json
+          from pathlib import Path
+          p = Path("reports/pip-audit.json")
+          data = json.loads(p.read_text()) if p.exists() else {"dependencies": []}
+          deps = data.get("dependencies") or []
+          count = sum(len(d.get("vulns") or []) for d in deps)
+          print(f"vulns={count}")
+          raise SystemExit(1 if count else 0)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  evals:
+    name: Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Golden evals
+        run: |
+          mkdir -p reports
+          uv run python -m evals.runner | tee reports/evals.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  notify:
+    name: Notify
+    needs: [hygiene, quality, test, security, evals]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Slack / Gmail on failures
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }}
+          QUALITY: ${{ needs.quality.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          EVALS: ${{ needs.evals.result }}
+          HYGIENE: ${{ needs.hygiene.result }}
+          PR_URL: ${{ github.event.pull_request.html_url || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          from automation.notify.reports import NotificationService
+
+          jobs = {
+              "hygiene": os.environ["HYGIENE"],
+              "quality": os.environ["QUALITY"],
+              "test": os.environ["TEST"],
+              "security": os.environ["SECURITY"],
+              "evals": os.environ["EVALS"],
+          }
+          failed = [k for k, v in jobs.items() if v == "failure"]
+          if not failed:
+              print("no failures; skip notify")
+              raise SystemExit(0)
+          svc = NotificationService(use_llm=bool(os.environ.get("OPENAI_API_KEY")))
+          print(svc.dispatch("failed_jobs", {
+              "branch": os.environ.get("GITHUB_REF_NAME", ""),
+              "pr_url": os.environ.get("PR_URL", ""),
+              "pr_title": os.environ.get("PR_TITLE", ""),
+              "author": os.environ.get("GITHUB_ACTOR", ""),
+              "failures": failed,
+              "run_url": os.environ.get("RUN_URL", ""),
+          }))
+          PY

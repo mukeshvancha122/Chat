@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "ready_for_merge": { "type": "boolean" },
+    "blocking_reasons": { "type": "array", "items": { "type": "string" } },
+    "checks_ok": { "type": "boolean" },
+    "security_ok": { "type": "boolean" },
+    "evals_ok": { "type": "boolean" },
+    "naming_ok": { "type": "boolean" },
+    "human_approval_required": { "type": "boolean" },
+    "summary": { "type": "string" }
+  },
+  "required": [
+    "ready_for_merge",
+    "blocking_reasons",
+    "checks_ok",
+    "security_ok",
+    "evals_ok",
+    "naming_ok",
+    "human_approval_required",
+    "summary"
+  ]
+}

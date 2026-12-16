@@ -1,0 +1,201 @@
+# Bounded self-healing after CI fails on a pull_request (max 3 attempts).
+# Uses OPENAI_API_KEY agents; never merges. Pushes fix commits to the PR branch.
+#
+# Secrets: OPENAI_API_KEY, SLACK_WEBHOOK_URL, GMAIL_*, plus default GITHUB_TOKEN
+# with contents:write + pull-requests:write on this workflow only.
+
+name: Self-heal
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: "Heal attempt number (1-3)"
+        required: true
+        default: "1"
+      dry_run:
+        description: "Dry-run agents without applying patches"
+        type: boolean
+        default: false
+
+concurrency:
+  group: heal-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+  checks: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  MAX_HEAL_ATTEMPTS: "3"
+
+jobs:
+  heal:
+    name: Self-heal loop
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'failure' &&
+       github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve PR ref
+        id: meta
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName === 'workflow_dispatch') {
+              core.setOutput('ref', context.ref.replace('refs/heads/', ''));
+              core.setOutput('sha', context.sha);
+              core.setOutput('attempt', '${{ inputs.attempt || 1 }}');
+              core.setOutput('pr_url', '');
+              core.setOutput('pr_title', '');
+              core.setOutput('pr_number', '');
+              return;
+            }
+            const run = context.payload.workflow_run;
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:${run.head_branch}`,
+            });
+            const pr = prs[0];
+            if (!pr) {
+              core.setFailed(`No open PR for branch ${run.head_branch}`);
+              return;
+            }
+            // Count prior heal commits on this PR
+            const { data: commits } = await github.rest.pulls.listCommits({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const prior = commits.filter(c => {
+              const msg = c.commit.message || '';
+              return msg.includes('fix(ci): self-heal') || msg.includes('self-heal attempt') || msg.includes('fix(security):');
+            }).length;
+            const exhausted = prior >= 3;
+            const attempt = exhausted ? prior : prior + 1;
+            core.setOutput('ref', pr.head.ref);
+            core.setOutput('sha', pr.head.sha);
+            core.setOutput('attempt', String(attempt));
+            core.setOutput('exhausted', exhausted ? 'true' : 'false');
+            core.setOutput('pr_url', pr.html_url);
+            core.setOutput('pr_title', pr.title);
+            core.setOutput('pr_number', String(pr.number));
+            core.setOutput('pr_body', pr.body || '');
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - run: uv sync --all-groups
+
+      - name: Escalate if max attempts exhausted
+        if: steps.meta.outputs.exhausted == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }}
+          PR_URL: ${{ steps.meta.outputs.pr_url }}
+          PR_TITLE: ${{ steps.meta.outputs.pr_title }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          from automation.notify.reports import NotificationService
+          NotificationService(use_llm=bool(os.environ.get("OPENAI_API_KEY"))).dispatch(
+              "failed_pr_report",
+              {
+                  "pr_url": os.environ.get("PR_URL", ""),
+                  "pr_title": os.environ.get("PR_TITLE", ""),
+                  "branch": "${{ steps.meta.outputs.ref }}",
+                  "attempt": 3,
+                  "max_attempts": 3,
+                  "failures": ["max_heal_attempts"],
+                  "last_error": "Self-heal retries exhausted; human intervention required",
+                  "owner": os.environ.get("GITHUB_ACTOR", ""),
+              },
+          )
+          PY
+          exit 1
+
+      - name: Download CI reports if available
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          path: artifacts
+
+      - name: Materialize reports/
+        run: |
+          mkdir -p reports
+          if [ -d artifacts ]; then
+            find artifacts -type f \( -name '*.txt' -o -name '*.json' -o -name '*.xml' \) -exec cp {} reports/ \; || true
+          fi
+          # Always produce a gates.json baseline for the healer
+          uv run python -m automation.ci.run_gates > reports/gates-live.json || true
+          cp reports/gates-live.json reports/gates.json || true
+
+      - name: Write current PR body
+        env:
+          PR_BODY: ${{ steps.meta.outputs.pr_body }}
+        run: |
+          mkdir -p reports
+          printf '%s\n' "$PR_BODY" > reports/pr_body.md
+
+      - name: Run heal attempt
+        id: heal
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }}
+          PR_URL: ${{ steps.meta.outputs.pr_url }}
+          PR_TITLE: ${{ steps.meta.outputs.pr_title }}
+          PR_BODY_FILE: reports/pr_body.md
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GITHUB_HEAD_REF: ${{ steps.meta.outputs.ref }}
+        run: |
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA="--dry-run"
+          fi
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::OPENAI_API_KEY is required for self-heal"
+            exit 1
+          fi
+          uv run python -m automation.ci.heal --attempt "${{ steps.meta.outputs.attempt }}" --reports-dir reports --json-out reports/heal.json $EXTRA
+
+      - name: Push heal commit
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        run: |
+          git config user.name "ci-self-heal[bot]"
+          git config user.email "ci-self-heal[bot]@users.noreply.github.com"
+          git pull --rebase || true
+          git push origin "HEAD:${{ steps.meta.outputs.ref }}"
+
+      - name: Update PR body
+        if: steps.meta.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr edit "${{ steps.meta.outputs.pr_number }}" --body-file reports/pr_body.md

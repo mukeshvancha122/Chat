@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "verdict": { "type": "string", "enum": ["approve", "request_changes", "comment"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+          "path": { "type": "string" },
+          "issue": { "type": "string" },
+          "recommendation": { "type": "string" }
+        },
+        "required": ["severity", "path", "issue", "recommendation"]
+      }
+    },
+    "over_broad_edits": { "type": "boolean" },
+    "summary": { "type": "string" }
+  },
+  "required": ["verdict", "findings", "over_broad_edits", "summary"]
+}

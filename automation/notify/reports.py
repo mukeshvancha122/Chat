@@ -1,0 +1,157 @@
+"""High-level notification/report dispatch for required CI events."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from automation.agent_runner import run_agent
+from automation.config import NotifyConfig
+from automation.notify.gmail import send_gmail
+from automation.notify.slack import send_slack
+from automation.redact import redact
+
+
+class NotificationService:
+    def __init__(self, config: NotifyConfig | None = None, *, use_llm: bool = True):
+        self.config = config or NotifyConfig.from_env()
+        self.use_llm = use_llm
+
+    def dispatch(self, event_type: str, context: dict[str, Any]) -> dict[str, Any]:
+        context = {**context, "event_type": event_type}
+        if self.use_llm:
+            try:
+                drafted = run_agent("notification_reporting", context).output
+            except Exception:
+                drafted = self._template(event_type, context)
+        else:
+            drafted = self._template(event_type, context)
+
+        slack_text = drafted.get("slack_message") or self._template(event_type, context)["slack_message"]
+        email_subject = drafted.get("email_subject") or f"[{event_type}] CI report"
+        email_body = drafted.get("email_body") or slack_text
+        include_gmail = bool(drafted.get("include_gmail")) or event_type == "failed_pr_report"
+
+        slack_result = send_slack(
+            self.config.slack_webhook_url,
+            slack_text,
+            dry_run=self.config.dry_run,
+        )
+        gmail_result = None
+        if include_gmail:
+            gmail_result = send_gmail(
+                user=self.config.gmail_user,
+                app_password=self.config.gmail_app_password,
+                to_addrs=self.config.gmail_to,
+                subject=email_subject,
+                body=email_body,
+                dry_run=self.config.dry_run,
+            )
+        return {
+            "event_type": event_type,
+            "slack": slack_result,
+            "gmail": gmail_result,
+            "draft": drafted,
+        }
+
+    def _template(self, event_type: str, ctx: dict[str, Any]) -> dict[str, Any]:
+        pr_url = ctx.get("pr_url") or ""
+        branch = ctx.get("branch") or ""
+        author = ctx.get("author") or "unknown"
+        agent = ctx.get("agent") or ""
+        attempt = ctx.get("attempt")
+        max_attempts = ctx.get("max_attempts") or 3
+        failures = ctx.get("failures") or []
+        risk = ctx.get("risk_level") or "unknown"
+
+        if event_type in {"pr_opened", "agent_pr_opened"}:
+            tag = "🤖 *Agent-raised PR*" if event_type == "agent_pr_opened" or ctx.get("agent_authored") else "PR opened"
+            text = (
+                f"{tag}\n"
+                f"• PR: {pr_url}\n"
+                f"• Branch: `{branch}`\n"
+                f"• Author: {author}" + (f" / agent `{agent}`" if agent else "") + "\n"
+                f"• Risk: {risk}\n"
+                f"• Checks: {ctx.get('checks_status', 'pending')}"
+            )
+            return {
+                "event_type": event_type,
+                "severity": "info",
+                "slack_message": text,
+                "email_subject": f"PR opened: {ctx.get('pr_title') or branch}",
+                "email_body": text,
+                "include_gmail": False,
+            }
+
+        if event_type == "failed_jobs":
+            text = (
+                f"❌ CI job failure\n"
+                f"• PR: {pr_url}\n"
+                f"• Branch: `{branch}`\n"
+                f"• Failures: {', '.join(failures) or 'unknown'}\n"
+                f"• Run: {ctx.get('run_url', '')}"
+            )
+            return {
+                "event_type": event_type,
+                "severity": "error",
+                "slack_message": text,
+                "email_subject": f"CI failed on {branch}",
+                "email_body": text,
+                "include_gmail": False,
+            }
+
+        if event_type == "self_heal_attempt":
+            text = (
+                f"🩹 Self-heal attempt {attempt}/{max_attempts}\n"
+                f"• Agent: `{agent or 'self_healing_patch'}`\n"
+                f"• Branch: `{branch}`\n"
+                f"• Status: {ctx.get('heal_status', 'running')}\n"
+                f"• PR: {pr_url}"
+            )
+            return {
+                "event_type": event_type,
+                "severity": "warning",
+                "slack_message": text,
+                "email_subject": f"Self-heal {attempt}/{max_attempts} on {branch}",
+                "email_body": text,
+                "include_gmail": False,
+            }
+
+        if event_type == "security_auto_healed":
+            text = (
+                f"🛡️ Security finding auto-healed\n"
+                f"• Branch: `{branch}`\n"
+                f"• Fixed: {redact(str(ctx.get('fixed_summary', '')))}\n"
+                f"• Remaining risk: {risk}\n"
+                f"• Verification: {ctx.get('verification', 'pending')}\n"
+                f"• PR: {pr_url}"
+            )
+            return {
+                "event_type": event_type,
+                "severity": "warning",
+                "slack_message": text,
+                "email_subject": f"Security auto-healed on {branch}",
+                "email_body": text,
+                "include_gmail": False,
+            }
+
+        # failed_pr_report
+        text = (
+            f"🚨 *Failed PR Report*\n"
+            f"• Title: {ctx.get('pr_title', '')}\n"
+            f"• URL: {pr_url}\n"
+            f"• Branch: `{branch}`\n"
+            f"• Owner: {ctx.get('owner', author)}\n"
+            f"• Failing jobs: {', '.join(failures) or 'unknown'}\n"
+            f"• Self-heal attempts: {attempt}/{max_attempts}\n"
+            f"• Last error: {redact(str(ctx.get('last_error', '')))}\n"
+            f"• Files changed: {', '.join(ctx.get('files_changed') or [])}\n"
+            f"• Next action: human review required (do not merge)"
+        )
+        return {
+            "event_type": "failed_pr_report",
+            "severity": "critical",
+            "slack_message": text,
+            "email_subject": f"[Failed PR] {ctx.get('pr_title') or branch}",
+            "email_body": text,
+            "include_gmail": True,
+        }

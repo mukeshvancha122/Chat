@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "risk_level": { "type": "string", "enum": ["none", "low", "medium", "high", "critical"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": ["secret", "dependency", "sast", "auth", "config", "other"]
+          },
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+          "description": { "type": "string" },
+          "remediation": { "type": "string" }
+        },
+        "required": ["id", "category", "severity", "description", "remediation"]
+      }
+    },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" },
+          "action": { "type": "string", "enum": ["create", "replace"] }
+        },
+        "required": ["path", "content", "action"]
+      }
+    },
+    "summary": { "type": "string" }
+  },
+  "required": ["risk_level", "findings", "patches", "summary"]
+}

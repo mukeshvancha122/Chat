@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "applicable": { "type": "boolean" },
+    "score": { "type": "number" },
+    "threshold": { "type": "number" },
+    "passed": { "type": "boolean" },
+    "failed_cases": { "type": "array", "items": { "type": "string" } },
+    "summary": { "type": "string" },
+    "recommendations": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": [
+    "applicable",
+    "score",
+    "threshold",
+    "passed",
+    "failed_cases",
+    "summary",
+    "recommendations"
+  ]
+}

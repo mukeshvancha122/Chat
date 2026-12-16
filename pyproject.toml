@@ -32,6 +32,10 @@ dev = [
     "pytest>=9.2.0",
     "pytest-mock>=3.17.0",
 ]
+devops = [
+    "jsonschema>=4.0.0",
+    "openai>=1.0.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -43,4 +47,5 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 # Streamlit UI uses a broad catch to surface errors to the user.
-ignore = ["BLE001"]
+# EXE001: CI modules are invoked via `python -m`, not as executables.
+ignore = ["BLE001", "EXE001"]

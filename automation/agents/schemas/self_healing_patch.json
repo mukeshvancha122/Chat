@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "should_patch": { "type": "boolean" },
+    "rationale": { "type": "string" },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" },
+          "action": { "type": "string", "enum": ["create", "replace"] }
+        },
+        "required": ["path", "content", "action"]
+      }
+    },
+    "commit_message": { "type": "string" },
+    "risk_level": { "type": "string", "enum": ["low", "medium", "high"] },
+    "security_finding_fixed": { "type": "boolean" }
+  },
+  "required": [
+    "should_patch",
+    "rationale",
+    "patches",
+    "commit_message",
+    "risk_level",
+    "security_finding_fixed"
+  ]
+}
