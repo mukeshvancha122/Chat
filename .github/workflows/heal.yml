@@ -37,6 +37,59 @@ env:
   MAX_HEAL_ATTEMPTS: "3"
 
 jobs:
+  # Visible specialist jobs (advisory). The heal loop still owns applying patches.
+  agents-heal-advisory:
+    name: "Agent: ${{ matrix.agent }}"
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        agent:
+          - issue_triage
+          - branch_pr_hygiene
+          - lint_type_fix
+          - test_reproduction
+          - implementation
+          - security_dependency
+          - llm_eval
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --all-groups
+      - name: Download CI reports if available
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          path: artifacts
+      - name: Run ${{ matrix.agent }} (advisory)
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_TITLE: ${{ github.event.workflow_run.display_title || '' }}
+        run: |
+          mkdir -p reports
+          uv run python -m automation.ci.run_gates > reports/gates-live.json || true
+          uv run python -m automation.ci.run_agent_job --agent "${{ matrix.agent }}" --reports-dir reports --artifacts-dir artifacts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: heal-agent-${{ matrix.agent }}
+          path: reports/
+          if-no-files-found: ignore
+
   heal:
     name: Self-heal loop
     if: >
@@ -205,7 +258,7 @@ jobs:
               --out reports/pr_body.md
           fi
 
-      - name: "Agent: ci_failure_triage + self_healing_patch"
+      - name: "Agents: triage → patch → critic → readiness → email"
         id: heal
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -219,7 +272,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GITHUB_HEAD_REF: ${{ steps.meta.outputs.ref }}
         run: |
-          echo "::group::Self-heal agents (triage → patch → re-gate → email report)"
+          echo "::group::Self-heal agents (ci_failure_triage → specialist patch → code_quality_critic → release_merge_readiness → notification_reporting)"
           EXTRA=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             EXTRA="--dry-run"

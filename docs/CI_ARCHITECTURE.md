@@ -11,7 +11,7 @@ Agents assist. Gates decide. Nothing merges itself.
 | Goal | How we enforce it |
 |---|---|
 | CI must be trustworthy | Ruff, pytest, pip-audit, evals are plain shell + Python — not LLM judgment |
-| Agents must be visible | Named jobs: roster showcase, notification, triage preview, heal loop |
+| Agents must be visible | All 12 agents appear as named `Agent: …` jobs in CI and/or Self-heal |
 | Failures become PRs | `Self-heal` workflow pushes `fix/<sha>-self-heal` and opens a PR |
 | Bounded autonomy | Max 3 heal attempts, path allowlist, no auto-merge, no self-approve |
 | Humans stay in the loop | Email/Slack on fail, heal, PR open, and success |
@@ -35,13 +35,16 @@ flowchart TB
     security[Security - pip-audit]
     evals[Evals - golden]
     roster[Agent: roster showcase]
+    early[Agents early: issue_triage / branch_pr_hygiene / code_quality_critic]
+    after[Agents after gates: security_dependency / llm_eval / release_merge_readiness]
+    fail[Agents on failure: triage / patch preview / lint / tests / implementation]
     notify[Agent: notification_reporting]
-    triagePreview[Agent: ci_failure_triage preview]
   end
 
   subgraph heal [Self-heal workflow]
+    advisory[Advisory agent matrix]
     resolve[Resolve target branch or create fix branch]
-    agents[ci_failure_triage then self_healing_patch]
+    agents[triage → specialist patch → critic → readiness]
     gates[Re-run deterministic gates]
     pushFix[Push heal commit]
     openPr[Open agent-authored PR]
@@ -58,11 +61,14 @@ flowchart TB
   security --> notify
   evals --> notify
   roster -.-> ci
+  early -.-> ci
 
+  ci -->|always| after
   ci -->|always| notify
-  ci -->|on failure| triagePreview
+  ci -->|on failure| fail
   ci -->|workflow_run conclusion=failure| heal
 
+  heal --> advisory
   resolve --> agents --> gates --> pushFix --> openPr --> report
 ```
 
@@ -186,24 +192,24 @@ Every agent call:
 
 Dry-run stubs exist when `AGENT_DRY_RUN=1` / missing key for local testing.
 
-### Roster (12)
+### Roster (12) — all hooked
 
-| # | Agent id | Used in CI today |
+| # | Agent id | Where it runs |
 |---|---|---|
-| 1 | `issue_triage` | Reserved |
-| 2 | `branch_pr_hygiene` | Reserved (hygiene is deterministic) |
-| 3 | `test_reproduction` | Reserved |
-| 4 | `implementation` | Reserved |
-| 5 | `lint_type_fix` | Reserved |
-| 6 | `code_quality_critic` | Reserved |
-| 7 | `security_dependency` | Reserved |
-| 8 | `llm_eval` | Reserved |
-| 9 | `ci_failure_triage` | CI preview + Self-heal |
-| 10 | `self_healing_patch` | Self-heal |
-| 11 | `release_merge_readiness` | Reserved |
-| 12 | `notification_reporting` | Every CI run + heal reports |
+| 1 | `issue_triage` | CI early job + Self-heal advisory |
+| 2 | `branch_pr_hygiene` | CI on PRs + Self-heal advisory (gates still deterministic) |
+| 3 | `test_reproduction` | CI on test failure + Self-heal advisory / optional patcher |
+| 4 | `implementation` | CI on quality/test failure + Self-heal advisory / optional patcher |
+| 5 | `lint_type_fix` | CI on quality failure + Self-heal advisory / optional patcher |
+| 6 | `code_quality_critic` | CI early job + after heal patch |
+| 7 | `security_dependency` | CI after security gate + Self-heal advisory / optional patcher |
+| 8 | `llm_eval` | CI after evals gate + Self-heal advisory |
+| 9 | `ci_failure_triage` | CI on failure + Self-heal loop (required) |
+| 10 | `self_healing_patch` | CI failure preview + Self-heal default patcher |
+| 11 | `release_merge_readiness` | CI after gates + after heal patch |
+| 12 | `notification_reporting` | Every CI run + heal / PR-opened emails |
 
-“Reserved” agents are defined with prompts/schemas so you can wire them into jobs without inventing a new framework later.
+Shared runner: `automation/ci/run_agent_job.py`. Agents advise or heal under allowlists — they never override green/red gates and never auto-merge.
 
 ---
 

@@ -1,6 +1,6 @@
 # Agentic CI/CD layout
 
-Full design + diagrams: [`AGENTIC_CI_ARCHITECTURE.md`](./AGENTIC_CI_ARCHITECTURE.md).
+Full design + diagrams: [`CI_ARCHITECTURE.md`](./CI_ARCHITECTURE.md).
 
 ```text
 .github/
@@ -31,23 +31,27 @@ evals/
 docs/
   BRANCH_PROTECTION.md
   AGENTIC_CI_LAYOUT.md
-  AGENTIC_CI_ARCHITECTURE.md
+  CI_ARCHITECTURE.md
 ```
 
-## Agent roster (12)
+## Agent roster (12) — all hooked
 
-1. `issue_triage`
-2. `branch_pr_hygiene`
-3. `test_reproduction`
-4. `implementation`
-5. `lint_type_fix`
-6. `code_quality_critic`
-7. `security_dependency`
-8. `llm_eval`
-9. `ci_failure_triage`
-10. `self_healing_patch`
-11. `release_merge_readiness`
-12. `notification_reporting`
+| Agent | CI | Self-heal |
+|---|---|---|
+| `issue_triage` | early advisory job | advisory job |
+| `branch_pr_hygiene` | PR advisory job | advisory job |
+| `test_reproduction` | on test failure | advisory + may be selected to patch |
+| `implementation` | on quality/test failure | advisory + may be selected to patch |
+| `lint_type_fix` | on quality failure | advisory + may be selected to patch |
+| `code_quality_critic` | early advisory job | after patch in heal loop |
+| `security_dependency` | after security gate | advisory + may be selected to patch |
+| `llm_eval` | after evals gate | advisory job |
+| `ci_failure_triage` | on any gate failure | heal loop (required) |
+| `self_healing_patch` | failure preview | heal loop default patcher |
+| `release_merge_readiness` | after gates | after patch in heal loop |
+| `notification_reporting` | every CI run (email) | heal + PR-opened emails |
+
+CLI helper: `uv run python -m automation.ci.run_agent_job --agent <id>`
 
 ## Local commands
 
@@ -56,5 +60,6 @@ uv sync --all-groups
 uv run python -m automation.ci.validate_branch --branch feat/demo
 uv run python -m automation.ci.run_gates
 uv run python -m evals.runner
+AGENT_DRY_RUN=1 uv run python -m automation.ci.run_agent_job --agent ci_failure_triage
 NOTIFY_DRY_RUN=1 AGENT_DRY_RUN=1 uv run python -m automation.ci.heal --attempt 1 --dry-run
 ```

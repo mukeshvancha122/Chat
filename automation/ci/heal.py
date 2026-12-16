@@ -99,7 +99,7 @@ def heal_once(
         patch_agent = "self_healing_patch"
 
     patch_out = run_agent(
-        patch_agent if patch_agent != "self_healing_patch" else "self_healing_patch",
+        patch_agent,
         {
             "attempt": attempt,
             "triage": triage,
@@ -110,13 +110,19 @@ def heal_once(
         dry_run=dry_run,
     ).output
 
-    # normalize patch shape across agents
+    # Normalize patch shape across specialist agents (lint / security / tests / implementation).
+    if patch_agent == "test_reproduction" and not patch_out.get("should_add_tests", True):
+        return {"status": "escalated", "reason": "agent_declined_patch", "patch": patch_out, "triage": triage}
     if "should_patch" in patch_out and not patch_out.get("should_patch"):
         return {"status": "escalated", "reason": "agent_declined_patch", "patch": patch_out, "triage": triage}
 
     patches = patch_out.get("patches") or []
     if not patches:
         return {"status": "escalated", "reason": "empty_patches", "patch": patch_out, "triage": triage}
+    patch_out.setdefault("commit_message", f"fix(ci): self-heal via {patch_agent} attempt {attempt}")
+    patch_out.setdefault("rationale", patch_out.get("summary") or patch_out.get("rationale") or "")
+    patch_out.setdefault("risk_level", "medium")
+    patch_out.setdefault("security_finding_fixed", patch_agent == "security_dependency" and bool(patches))
 
     from automation.ci.patches import path_allowed
 
@@ -276,6 +282,43 @@ def heal_once(
     security_fixed = bool(patch_out.get("security_finding_fixed"))
     heal_status = "success" if gates.get("ok") else "failed"
 
+    # Advisory specialists after the patch lands (do not block heal).
+    critic = {}
+    readiness = {}
+    try:
+        critic = run_agent(
+            "code_quality_critic",
+            {
+                "diff": "\n".join(touched),
+                "files_changed": touched,
+                "patch_rationale": patch_out.get("rationale") or "",
+                "instruction": "Critique the heal diff for over-broad edits. Advisory only.",
+            },
+            budget=budget,
+            dry_run=dry_run,
+        ).output
+        actions.append(f"code_quality_critic verdict=`{critic.get('verdict')}`")
+    except Exception as exc:
+        actions.append(f"code_quality_critic skipped: {exc}")
+    try:
+        readiness = run_agent(
+            "release_merge_readiness",
+            {
+                "gates": gates,
+                "files_changed": touched,
+                "agent": patch_agent,
+                "instruction": "Assess merge readiness. Always require human approval. Never auto-merge.",
+            },
+            budget=budget,
+            dry_run=dry_run,
+        ).output
+        actions.append(
+            f"release_merge_readiness ready={readiness.get('ready_for_merge')} "
+            f"(human_approval_required={readiness.get('human_approval_required', True)})"
+        )
+    except Exception as exc:
+        actions.append(f"release_merge_readiness skipped: {exc}")
+
     ctx = {
         "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME") or "",
         "pr_url": os.environ.get("PR_URL", ""),
@@ -332,6 +375,8 @@ def heal_once(
         "triage": triage,
         "patch": {k: v for k, v in patch_out.items() if k != "patches"},
         "gates": {"ok": gates.get("ok"), "failed": gates.get("failed")},
+        "code_quality_critic": critic,
+        "release_merge_readiness": readiness,
         "budget_tokens": budget.tokens_used,
     }
 
